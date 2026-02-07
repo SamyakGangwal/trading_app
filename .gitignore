@@ -1,0 +1,47 @@
+# ==========================
+# GLOBAL & OS
+# ==========================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+
+# ==========================
+# SECRETS (CRITICAL)
+# ==========================
+# Ignore all .env files in any subdirectory
+**/.env
+**/.env.local
+
+# ==========================
+# PYTHON (analysis_engine)
+# ==========================
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Virtual Environments
+analysis_engine/venv/
+analysis_engine/.venv/
+analysis_engine/env/
+
+# ==========================
+# RUST (librarian)
+# ==========================
+librarian/target/
+**/*.rs.bk
+
+# Note: We KEEP Cargo.lock for applications to ensure reproducible builds.
+
+# ==========================
+# DATA & LOCAL DBs
+# ==========================
+# Ignore the actual PDF files, but keep the folder structure
+librarian/data/pdfs/*
+!librarian/data/pdfs/.gitkeep
+
+# Ignore local database files if you are using SQLite (optional, since you use Postgres)
+*.sqlite3
+*.db

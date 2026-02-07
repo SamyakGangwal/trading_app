@@ -1,0 +1,4 @@
+psycopg2-binary
+pymupdf       # For fast PDF text extraction
+ollama        # Official Python client for Ollama
+python-dotenv
