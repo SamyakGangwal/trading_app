@@ -9,14 +9,11 @@ use services::Librarian;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // 1. Load Config
     let config = Config::from_env();
-
-    // 2. Initialize Service
     let librarian = Librarian::new(config).await?;
 
-    // 3. Execute Job
-    librarian.fetch_and_process().await?;
+    // CHANGE: fetch_and_process -> harvest_all
+    librarian.harvest_all().await?;
 
     Ok(())
 }

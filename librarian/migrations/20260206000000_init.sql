@@ -1,11 +1,11 @@
 -- 1. Papers Table (Metadata)
 CREATE TABLE IF NOT EXISTS papers (
-    id VARCHAR(50) PRIMARY KEY,
+    id VARCHAR(255) PRIMARY KEY,
     title TEXT NOT NULL,
     summary TEXT,
     published_date DATE,
     pdf_url TEXT,
-    primary_category VARCHAR(50),
+    primary_category VARCHAR(255),
     downloaded BOOLEAN DEFAULT FALSE,
     processed_by_ai BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS trade_constraints (
 -- 3. Hallucinations Log (For AI Punishment)
 CREATE TABLE IF NOT EXISTS ai_hallucinations (
     id SERIAL PRIMARY KEY,
-    paper_id VARCHAR(50) REFERENCES papers(id),
+    paper_id VARCHAR(255) REFERENCES papers(id),
     hallucination_text TEXT NOT NULL,
     correction_text TEXT NOT NULL,
     severity_score INT DEFAULT 1,
