@@ -19,16 +19,27 @@ def restore_database(backup_file):
     print("⚠️  Warning: This will overwrite existing data due to --clean flag in backup.")
     
     try:
-        # Use psql to execute the SQL commands in the backup file
-        command = ["psql", db_url, "-f", backup_file]
+        # Read the backup file and filter out the \restrict line
+        with open(backup_file, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
         
-        subprocess.run(command, check=True)
+        # Filter out the \restrict line
+        filtered_content = ''.join([line for line in lines if not line.strip().startswith('\\restrict')])
+        
+        # Use psql with stdin to execute the SQL commands
+        command = ["psql", db_url]
+        
+        result = subprocess.run(command, input=filtered_content, text=True, capture_output=True, check=True)
         print("✅ Restore successful.")
         
     except subprocess.CalledProcessError as e:
         print(f"❌ Error during restore: {e}")
+        if e.stderr:
+            print(f"Error details: {e.stderr}")
     except FileNotFoundError:
         print("❌ Error: 'psql' not found. Please add PostgreSQL bin directory to your PATH.")
+    except Exception as e:
+        print(f"❌ Error: {e}")
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:

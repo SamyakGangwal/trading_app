@@ -45,3 +45,20 @@ def save_analysis(paper_id, analysis_json):
     
     conn.commit()
     conn.close()
+
+def mark_analysis_failed(paper_id, error_message):
+    """Mark a paper as failed during AI processing."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    
+    # Keep processed_by_ai = FALSE so it can be retried later
+    # Optionally log the error in the summary field
+    cur.execute("""
+        UPDATE papers 
+        SET processed_by_ai = FALSE,
+            summary = %s
+        WHERE id = %s
+    """, (f"AI_PROCESSING_FAILED: {error_message}", paper_id))
+    
+    conn.commit()
+    conn.close()

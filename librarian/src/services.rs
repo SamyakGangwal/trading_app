@@ -196,10 +196,16 @@ impl Librarian {
         print!("Passed. ");
 
         // 3. Prepare Paths
-        // Convert "http://arxiv.org/abs/2301.12345" -> "http://arxiv.org/pdf/2301.12345.pdf"
-        // Note: OAI IDs usually come as "oai:arXiv.org:2301.12345" or raw IDs. 
-        // The struct parser handles the raw ID.
-        let pdf_url = format!("http://arxiv.org/pdf/{}.pdf", meta.id);
+        // For OLD-STYLE IDs (e.g., "cond-mat/0012479"), don't add .pdf extension
+        // For NEW-STYLE IDs (e.g., "2301.12345"), add .pdf extension
+        // ArXiv handles this automatically based on the identifier format
+        let pdf_url = if meta.id.contains('/') {
+            // Old-style: cond-mat/0012479 -> https://arxiv.org/pdf/cond-mat/0012479
+            format!("https://arxiv.org/pdf/{}", meta.id)
+        } else {
+            // New-style: 2301.12345 -> https://arxiv.org/pdf/2301.12345.pdf
+            format!("https://arxiv.org/pdf/{}.pdf", meta.id)
+        };
         
         // FILENAME SANITIZATION (Fix for os error 2)
         // "cond-mat/0001434" -> "cond-mat_0001434.pdf"
@@ -207,12 +213,46 @@ impl Librarian {
         let file_name = format!("{}.pdf", safe_filename);
         let file_path = Path::new(&self.config.download_dir).join(&file_name);
 
-        // 4. Download PDF
-        print!("⬇️  Downloading... ");
+        // 4. Download PDF (via OAI-PMH metadata)
+        println!("⬇️  Downloading from {}...", pdf_url);
         
-        // Propagate error so we don't skip papers on network failure
-        self.download_file(&pdf_url, &file_path).await?;
-        println!("Saved.");
+        // Try to download PDF
+        match self.download_file(&pdf_url, &file_path).await {
+            Ok(_) => {
+                println!("   ✅ Saved to {}", file_name);
+            }
+            Err(e) if e.to_string().contains("404") => {
+                // Paper exists but PDF not available (old papers, HTML only, etc.)
+                println!("   ⚠️  PDF not available (404). Checking for HTML...");
+                
+                // Try HTML format as fallback
+                let html_url = format!("https://arxiv.org/html/{}/", meta.id);
+                
+                // Parse date for DB insertion
+                let date = NaiveDate::parse_from_str(
+                    meta.created.as_deref().unwrap_or("1970-01-01"), 
+                    "%Y-%m-%d"
+                ).unwrap_or_default();
+                
+                // Save to DB with HTML URL instead
+                db::insert_paper(
+                    &self.pool, 
+                    &meta.id, 
+                    &meta.title.replace("\n", " ").trim(), 
+                    &meta.summary.trim(), 
+                    date, 
+                    &html_url,  // Store HTML URL instead of PDF
+                    &meta.categories
+                ).await?;
+                
+                println!("   📄 Saved metadata (HTML only): {}", html_url);
+                return Ok(true);
+            }
+            Err(e) => {
+                // Propagate other errors (network issues, etc.)
+                return Err(e);
+            }
+        }
 
         // 5. Save to DB
         // Parse date "2023-01-25"
@@ -240,8 +280,16 @@ impl Librarian {
         
         let res = self.client.get(url).send().await?;
         
-        if !res.status().is_success() {
-            anyhow::bail!("HTTP Error {}", res.status());
+        let status = res.status();
+        let final_url = res.url().clone();
+        
+        // Log if we were redirected
+        if final_url.as_str() != url {
+            println!("   🔀 Redirected to: {}", final_url);
+        }
+        
+        if !status.is_success() {
+            anyhow::bail!("HTTP Error {} for URL {}", status, final_url);
         }
         
         let mut file = fs::File::create(path)?;

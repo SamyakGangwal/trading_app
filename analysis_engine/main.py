@@ -1,6 +1,6 @@
 import time
 import os
-from db import fetch_unread_papers, save_analysis, get_hallucinations
+from db import fetch_unread_papers, save_analysis, get_hallucinations, mark_analysis_failed
 from pdf_processor import extract_text_from_pdf
 from llm_agent import ResearchAgent
 
@@ -25,7 +25,10 @@ def run_analysis_cycle():
     print(f"📄 Found {len(papers)} unread papers.")
 
     for paper in papers:
-        pdf_path = os.path.join(PDF_DIR, f"{paper['id']}.pdf")
+        # Sanitize paper ID for filename (same as librarian does)
+        # "cond-mat/0001434" -> "cond-mat_0001434.pdf"
+        safe_filename = paper['id'].replace("/", "_")
+        pdf_path = os.path.join(PDF_DIR, f"{safe_filename}.pdf")
         
         if not os.path.exists(pdf_path):
             print(f"⚠️ PDF not found: {pdf_path}")
@@ -37,16 +40,34 @@ def run_analysis_cycle():
         raw_text = extract_text_from_pdf(pdf_path)
         
         if raw_text:
-            # Step B: AI Analysis
+            # Step B: AI Analysis (with retry on failure)
             print("   -> Sending to Llama 3...")
-            analysis = agent.analyze_paper(raw_text, constraints)
+            analysis, error = agent.analyze_paper(raw_text, constraints)
+            
+            # Retry once if failed
+            if not analysis:
+                print("   🔄 Retrying...")
+                first_error = error  # Keep track of first error
+                time.sleep(1)
+                analysis, error = agent.analyze_paper(raw_text, constraints)
+                # If second attempt also failed, combine error messages
+                if not analysis and first_error:
+                    error = f"1st attempt: {first_error} | 2nd attempt: {error}"
             
             if analysis:
                 # Step C: Save Result
                 save_analysis(paper['id'], analysis)
                 print("   ✅ Analysis Saved.")
             else:
-                print("   ❌ Analysis Failed.")
+                # Log the failure with details
+                print(f"   ❌ Analysis Failed after retry.")
+                print(f"   📋 Paper ID: {paper['id']}")
+                print(f"   🔍 Error: {error if error else 'Unknown error - no error message returned'}")
+                mark_analysis_failed(paper['id'], error if error else "Unknown error")
+        else:
+            # PDF extraction failed
+            print(f"   ❌ PDF extraction failed for paper {paper['id']}")
+            mark_analysis_failed(paper['id'], "PDF text extraction failed")
         
         # Sleep briefly to not overheat the CPU/GPU
         time.sleep(2)
