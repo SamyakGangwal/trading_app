@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod models;
 mod services;
+mod curator;
 
 use anyhow::Result;
 use config::Config;

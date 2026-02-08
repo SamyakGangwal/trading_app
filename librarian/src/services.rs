@@ -1,5 +1,10 @@
-use crate::{config::Config, db, models::OaiResponse};
-use anyhow::{Context, Result};
+use crate::{
+    config::Config,
+    curator::Curator,
+    db,
+    models::{ArxivMetadata, OaiResponse},
+};
+use anyhow::Result;
 use chrono::NaiveDate;
 use futures::StreamExt;
 use reqwest::Client;
@@ -11,6 +16,7 @@ pub struct Librarian {
     client: Client,
     config: Config,
     pool: Pool<Postgres>,
+    curator: Curator,
 }
 
 impl Librarian {
@@ -22,162 +28,225 @@ impl Librarian {
         Ok(Self {
             client: Client::builder()
                 .user_agent("TradeApp-ResearchBot/1.0 (STEM OPT Research Project)")
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(60)) // Increased timeout for large downloads
                 .build()?,
             config,
             pool,
+            curator: Curator::new(),
         })
     }
 
     pub async fn harvest_all(&self) -> Result<()> {
-        // We only harvest 'q-fin' set for now.
-        // OAI-PMH automatically batches records (usually 1000 at a time).
-        let mut resumption_token: Option<String> = None;
-        let set = self.config.sets[0];
+        let mut papers_processed = 0;
+        const SESSION_LIMIT: usize = 200;
 
-        loop {
-            // 1. Build URL
-            let url = match &resumption_token {
-                Some(token) => format!(
-                    "{}?verb=ListRecords&resumptionToken={}",
-                    self.config.base_oai_url, token
-                ),
-                None => format!(
-                    "{}?verb=ListRecords&metadataPrefix=arXiv&set={}",
-                    self.config.base_oai_url, set
-                ),
-            };
-
-            println!("📡 Fetching OAI Batch...");
-
-            // 2. Fetch
-            let text = self.client.get(&url).send().await?.text().await?;
-
-            // Debug: If parsing fails, we want to know why
-            let response: OaiResponse = match quick_xml::de::from_str(&text) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    println!("❌ XML Parsing Error: {}", e);
-                    // Print the first 200 chars to see if we got a valid XML or an HTML error page
-                    println!(
-                        "   Raw Response Start: {}",
-                        &text.chars().take(200).collect::<String>()
-                    );
-                    anyhow::bail!("Failed to parse OAI XML");
-                }
-            };
-
-            let list = response.list_records;
-            println!("   -> Received {} records.", list.records.len());
-
-            // 3. Process Records
-            for record in list.records {
-                if let Some(meta) = record.metadata {
-                    self.process_single_record(meta.arxiv).await?;
-                }
+        // We iterate through sets defined in config (usually just "q-fin")
+        for set in &self.config.sets {
+            if papers_processed >= SESSION_LIMIT {
+                break;
             }
-
-            // 4. Handle Pagination
-            match list.resumption_token {
-                Some(token_obj)
-                    if token_obj.token.is_some()
-                        && !token_obj.token.as_ref().unwrap().is_empty() =>
-                {
-                    resumption_token = token_obj.token;
-                    let cursor = token_obj.cursor.unwrap_or(0);
-                    let total = token_obj.total_size.unwrap_or(0);
-
-                    println!(
-                        "🔄 Token found. Cursor: {}/{}. Sleeping 10s...",
-                        cursor, total
-                    );
-                    // ArXiv strict rule: Wait 10-20 seconds between OAI requests
-                    sleep(Duration::from_secs(10)).await;
+            println!("📚 Starting harvest for set: {}", set);
+            
+            // Persistence: Load token from disk if exists
+            let token_file = Path::new(&self.config.download_dir).join(format!("resumption_{}.txt", set));
+            let mut resumption_token: Option<String> = if token_file.exists() {
+                match fs::read_to_string(&token_file) {
+                    Ok(t) => {
+                        let t = t.trim().to_string();
+                        if t.is_empty() { None } else { 
+                            println!("🔄 Resuming with token from disk.");
+                            Some(t) 
+                        }
+                    },
+                    Err(_) => None,
                 }
-                _ => {
-                    println!("✅ Harvesting Complete. No more tokens.");
+            } else {
+                None
+            };
+
+            loop {
+                if papers_processed >= SESSION_LIMIT {
+                    println!("🛑 Session limit of {} papers reached.", SESSION_LIMIT);
                     break;
+                }
+
+                // 1. Build URL
+                let url = match &resumption_token {
+                    Some(token) => format!(
+                        "{}?verb=ListRecords&resumptionToken={}", 
+                        self.config.base_oai_url, token
+                    ),
+                    None => format!(
+                        "{}?verb=ListRecords&metadataPrefix=arXiv&set={}", 
+                        self.config.base_oai_url, set
+                    ),
+                };
+
+                println!("📡 Fetching OAI Batch...");
+
+                // 2. Fetch & Parse
+                // We handle errors gracefully here to not crash the whole long-running job
+                let response_text = match self.client.get(&url).send().await {
+                    Ok(resp) => match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("❌ Failed to read response text: {}", e);
+                            break; 
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("❌ Network Request Failed: {}", e);
+                        // Optional: Add retry logic here
+                        break;
+                    }
+                };
+
+                // Use the fix for <ListRecords> vs listRecords
+                let response: OaiResponse = match quick_xml::de::from_str(&response_text) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("❌ XML Parse Error: {}", e);
+                        // Sometimes arXiv returns HTML error pages (503), print snippet to debug
+                        eprintln!("   Snippet: {}", response_text.chars().take(100).collect::<String>());
+                        break;
+                    }
+                };
+
+                let list = response.list_records;
+                println!("   -> Received {} records.", list.records.len());
+
+                // 3. Process Records
+                for record in list.records {
+                    if papers_processed >= SESSION_LIMIT {
+                        break;
+                    }
+                    if let Some(meta) = record.metadata {
+                        // Propagate error to stop harvest if Curator fails (429) or PDF fails
+                        if self.process_single_record(meta.arxiv).await? {
+                            papers_processed += 1;
+                        }
+                    }
+                }
+
+                if papers_processed >= SESSION_LIMIT {
+                    println!("🛑 Session limit of {} papers reached.", SESSION_LIMIT);
+                    break;
+                }
+
+                // 4. Handle Pagination (Resumption Token)
+                match list.resumption_token {
+                    Some(token_obj) if token_obj.token.is_some() && !token_obj.token.as_ref().unwrap().is_empty() => {
+                        let new_token = token_obj.token.unwrap();
+                        
+                        // Save progress to disk
+                        if let Err(e) = fs::write(&token_file, &new_token) {
+                            eprintln!("⚠️ Failed to save resumption token: {}", e);
+                        }
+
+                        resumption_token = Some(new_token);
+                        let cursor = token_obj.cursor.unwrap_or(0);
+                        let total = token_obj.total_size.unwrap_or(0);
+                        
+                        println!("🔄 Token found. Cursor: {}/{}. Sleeping 10s...", cursor, total);
+                        // MANDATORY: ArXiv requires 10-20s wait between OAI requests
+                        sleep(Duration::from_secs(10)).await;
+                    }
+                    _ => {
+                        println!("✅ Harvesting Complete for set {}.", set);
+                        // Clean up token file on completion
+                        let _ = fs::remove_file(&token_file);
+                        break;
+                    }
                 }
             }
         }
-
         Ok(())
     }
 
-    async fn process_single_record(&self, meta: crate::models::ArxivMetadata) -> Result<()> {
-        // 1. Filter Sub-categories
-        // We requested 'q-fin' (all finance), but maybe we only want specific ones?
-        // Let's keep everything in 'q-fin' for now as per your "All Possible Papers" request.
-
-        // 2. Check DB
+    async fn process_single_record(&self, meta: ArxivMetadata) -> Result<bool> {
+        // 1. Check DB first (Cheapest check)
         if db::paper_exists(&self.pool, &meta.id).await? {
-            return Ok(());
+            return Ok(false);
         }
 
-        // 3. Construct PDF URL
-        // OAI metadata gives "oai:arXiv.org:2301.12345", we need "http://arxiv.org/pdf/2301.12345.pdf"
+        // Parse date early so we can use it for rejected records too
+        let date = NaiveDate::parse_from_str(
+            meta.created.as_deref().unwrap_or("1970-01-01"), 
+            "%Y-%m-%d"
+        ).unwrap_or_default();
+
+        // 2. CURATOR CHECK (The Guard Dog)
+        // Before downloading, we check if the paper is trustworthy.
+        print!("🔍 Auditing {}... ", meta.id);
+        if !self.curator.check_trustworthiness(&meta.id).await? {
+            // Store as rejected so we don't re-audit it later.
+            // We use "REJECTED" as the PDF URL to flag it.
+            db::insert_paper(
+                &self.pool, 
+                &meta.id, 
+                &meta.title.replace("\n", " ").trim(), 
+                &meta.summary.trim(), 
+                date, 
+                "REJECTED", 
+                &meta.categories
+            ).await?;
+            println!("🚫 REJECTED (Low Trust Score)");
+            return Ok(true);
+        }
+        print!("Passed. ");
+
+        // 3. Prepare Paths
+        // Convert "http://arxiv.org/abs/2301.12345" -> "http://arxiv.org/pdf/2301.12345.pdf"
+        // Note: OAI IDs usually come as "oai:arXiv.org:2301.12345" or raw IDs. 
+        // The struct parser handles the raw ID.
         let pdf_url = format!("http://arxiv.org/pdf/{}.pdf", meta.id);
-
-        // 4. Download PDF
-        // Note: For massive bulk harvest, you might want to separate Metadata Sync from PDF Download.
-        // Downloading 50,000 PDFs in one loop will take days.
-        // Strategy: Save metadata first, download PDF later (or lazily).
-        // For now, we download immediately but handle errors gracefully.
-
-        // --- FIX START ---
-        // Replace slash with underscore so it doesn't try to create directories
+        
+        // FILENAME SANITIZATION (Fix for os error 2)
         // "cond-mat/0001434" -> "cond-mat_0001434.pdf"
         let safe_filename = meta.id.replace("/", "_");
         let file_name = format!("{}.pdf", safe_filename);
-        // --- FIX END ---
-
         let file_path = Path::new(&self.config.download_dir).join(&file_name);
 
-        print!(
-            "⬇️  {}: {}... ",
-            meta.id,
-            meta.title.chars().take(30).collect::<String>()
-        );
-
-        if let Err(e) = self.download_file(&pdf_url, &file_path).await {
-            println!("❌ PDF Fail: {}", e);
-            // We still save metadata, but mark downloaded=FALSE
-            // You can add a 'downloaded' flag to insert_paper args
-        } else {
-            println!("Saved.");
-        }
+        // 4. Download PDF
+        print!("⬇️  Downloading... ");
+        
+        // Propagate error so we don't skip papers on network failure
+        self.download_file(&pdf_url, &file_path).await?;
+        println!("Saved.");
 
         // 5. Save to DB
-        // Parse date from "2023-01-25" string
-        let date =
-            NaiveDate::parse_from_str(meta.created.as_deref().unwrap_or("1970-01-01"), "%Y-%m-%d")
-                .unwrap_or_default();
+        // Parse date "2023-01-25"
+        let date = NaiveDate::parse_from_str(
+            meta.created.as_deref().unwrap_or("1970-01-01"), 
+            "%Y-%m-%d"
+        ).unwrap_or_default();
 
         db::insert_paper(
-            &self.pool,
-            &meta.id,
-            &meta.title.replace("\n", " ").trim(),
-            &meta.summary.trim(),
-            date,
-            &pdf_url,
-            &meta.categories,
-        )
-        .await?;
+            &self.pool, 
+            &meta.id, 
+            &meta.title.replace("\n", " ").trim(), 
+            &meta.summary.trim(), 
+            date, 
+            &pdf_url, 
+            &meta.categories
+        ).await?;
 
-        Ok(())
+        Ok(true)
     }
 
     async fn download_file(&self, url: &str, path: &Path) -> Result<()> {
-        // Add a small delay between PDF downloads too, to be safe
-        sleep(Duration::from_millis(500)).await;
-
+        // Be polite to the PDF server too
+        sleep(Duration::from_millis(500)).await; 
+        
         let res = self.client.get(url).send().await?;
+        
         if !res.status().is_success() {
             anyhow::bail!("HTTP Error {}", res.status());
         }
-
+        
         let mut file = fs::File::create(path)?;
         let mut stream = res.bytes_stream();
+        
         while let Some(item) = stream.next().await {
             let chunk = item?;
             file.write_all(&chunk)?;
